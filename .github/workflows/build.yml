@@ -1,0 +1,1114 @@
+name: ASHFALL PSP
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Create game source
+        shell: bash
+        run: |
+          mkdir -p game
+          cd game
+
+          cat > Makefile <<'MAKE'
+          TARGET = ASHFALL
+          OBJS = main.o
+          CFLAGS = -O2 -G0 -Wall -std=gnu99
+          BUILD_PRX = 1
+          PSP_LARGE_MEMORY = 0
+          EXTRA_TARGETS = EBOOT.PBP
+          PSP_EBOOT_TITLE = ASHFALL v0.2
+          LIBS = -lpspaudiolib -lpspaudio -lm
+          PSPSDK := $(shell psp-config --pspsdk-path)
+          include $(PSPSDK)/lib/build.mak
+          MAKE
+
+          cat > main.c <<'GAME'
+          #include <pspkernel.h>
+          #include <pspdisplay.h>
+          #include <pspctrl.h>
+          #include <pspge.h>
+          #include <pspaudiolib.h>
+          #include <stdint.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <math.h>
+
+          PSP_MODULE_INFO("ASHFALL",0,1,0);
+          PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
+
+          #define W 480
+          #define H 272
+          #define S 512
+          #define GROUND 242
+          #define MAXE 9
+          #define MAXB 32
+          #define MAXP 6
+
+          #define C(r,g,b) ((uint32_t)(r)|((uint32_t)(g)<<8)|((uint32_t)(b)<<16)|0xff000000u)
+
+          #define WHITE C(240,241,230)
+          #define RED C(224,62,80)
+          #define GOLD C(250,190,67)
+          #define CYAN C(56,228,211)
+          #define DARK C(14,14,28)
+          #define PURPLE C(150,78,210)
+
+          typedef struct {
+              float x,y,vy;
+              int hp,maxhp,dir;
+              int jumps,roll,rcd;
+              int atk,acd,inv;
+              int damage;
+          } Player;
+
+          typedef struct {
+              float x,y;
+              int hp,maxhp,type;
+              int cd,hit,dir;
+          } Enemy;
+
+          typedef struct {
+              float x,y,vx,vy;
+              int active;
+          } Bullet;
+
+          typedef struct {
+              int x,y,w;
+          } Platform;
+
+          static Player p;
+          static Enemy e[MAXE];
+          static Bullet bullet[MAXB];
+          static Platform plat[MAXP];
+
+          static uint32_t *fb;
+          static uint32_t *screen[2];
+
+          static int room=1;
+          static int count=0;
+          static int frame=0;
+          static int state=0;
+          static int cleared=0;
+          static int page=0;
+          static int chest=0;
+          static int reward=0;
+          static int shake=0;
+
+          static volatile int running=1;
+          static volatile int sound=0;
+          static volatile int bossMusic=0;
+
+          static int exitCB(int a,int b,void *c){
+              running=0;
+              return 0;
+          }
+
+          static int cbThread(SceSize a,void *b){
+              int cb=sceKernelCreateCallback(
+                  "Exit",exitCB,NULL);
+              sceKernelRegisterExitCallback(cb);
+              sceKernelSleepThreadCB();
+              return 0;
+          }
+
+          static void setupCallbacks(void){
+              int t=sceKernelCreateThread(
+                  "Callbacks",cbThread,0x11,
+                  0x1000,THREAD_ATTR_USER,NULL);
+              if(t>=0)
+                  sceKernelStartThread(t,0,NULL);
+          }
+
+          static void rect(int x,int y,int w,int h,
+                           uint32_t color){
+              if(x<0){w+=x;x=0;}
+              if(y<0){h+=y;y=0;}
+              if(x+w>W)w=W-x;
+              if(y+h>H)h=H-y;
+              if(w<=0||h<=0)return;
+
+              for(int j=0;j<h;j++){
+                  uint32_t *row=fb+(y+j)*S+x;
+                  for(int i=0;i<w;i++)
+                      row[i]=color;
+              }
+          }
+
+          static const char *font[]={
+              "75757","26227","71747",
+              "71717","55711","74717",
+              "74757","71111","75757",
+              "75717",
+              "25755","65656","34443",
+              "65556","74647","74644",
+              "34553","55755","72227",
+              "11152","55655","44447",
+              "57755","57775","25552",
+              "65644","25573","65655",
+              "34716","72222","55557",
+              "55552","55775","55255",
+              "55222","71247"
+          };
+
+          static void text(int x,int y,const char *s,
+                           int z,uint32_t col){
+              while(*s){
+                  int i=-1;
+                  if(*s>='0'&&*s<='9')
+                      i=*s-'0';
+                  if(*s>='A'&&*s<='Z')
+                      i=10+*s-'A';
+
+                  if(i>=0){
+                      for(int r=0;r<5;r++){
+                          int bits=font[i][r]-'0';
+                          for(int k=0;k<3;k++){
+                              if(bits&(4>>k))
+                                  rect(x+k*z,y+r*z,z,z,col);
+                          }
+                      }
+                  }
+
+                  x+=4*z;
+                  s++;
+              }
+          }
+
+          static void number(int x,int y,int n,
+                             int z,uint32_t col){
+              char buf[12];
+              int i=10;
+              buf[11]=0;
+              if(n<0)n=0;
+
+              do{
+                  buf[i--]='0'+n%10;
+                  n/=10;
+              }while(n&&i>=0);
+
+              text(x,y,&buf[i+1],z,col);
+          }
+
+          static void audio(void *buffer,
+                            unsigned int n,void *data){
+              short *out=(short*)buffer;
+
+              static unsigned int t=0;
+              static unsigned int a=0;
+              static unsigned int b=0;
+              static unsigned int fx=0;
+              static unsigned int noise=12345;
+              static int effect=0;
+              static int left=0;
+
+              const int melody[16]={
+                  294,349,440,523,
+                  440,349,330,294,
+                  262,330,392,466,
+                  392,330,262,220
+              };
+
+              const int bass[8]={
+                  147,147,131,131,
+                  110,110,98,110
+              };
+
+              if(sound){
+                  effect=sound;
+                  sound=0;
+                  left=5500;
+                  fx=0;
+              }
+
+              for(unsigned int i=0;i<n;i++){
+                  unsigned int beat=t/
+                      (bossMusic?4500u:6500u);
+
+                  int freq=melody[beat%16];
+                  int low=bass[(beat/2)%8];
+
+                  if(bossMusic)
+                      freq+=freq/2;
+
+                  a+=(unsigned int)freq*97391u;
+                  b+=(unsigned int)low*97391u;
+
+                  int v=(a&0x80000000u)?1050:-1050;
+                  v+=(b&0x80000000u)?850:-850;
+
+                  noise=noise*1664525u+1013904223u;
+
+                  if(t%13000u<500u)
+                      v+=(noise&1u)?400:-400;
+
+                  if(left>0){
+                      int f=300;
+
+                      if(effect==1)
+                          f=300+(5500-left)/8;
+                      if(effect==2)
+                          f=150+left/8;
+                      if(effect==3)
+                          f=80+left/22;
+                      if(effect==4)
+                          f=650+(5500-left)/5;
+                      if(effect==5)
+                          f=100+left/12;
+
+                      fx+=(unsigned int)f*97391u;
+
+                      int s=(fx&0x80000000u)
+                          ?left:-left;
+
+                      if(effect==2||effect==3)
+                          s+=(noise&0x10000u)
+                              ?left/2:-left/2;
+
+                      v+=s;
+                      left--;
+                  }
+
+                  out[i*2]=(short)v;
+                  out[i*2+1]=(short)v;
+                  t++;
+              }
+          }
+
+          static void shoot(float x,float y,
+                            float vx,float vy){
+              for(int i=0;i<MAXB;i++){
+                  if(!bullet[i].active){
+                      bullet[i]=(Bullet){
+                          x,y,vx,vy,1
+                      };
+                      return;
+                  }
+              }
+          }
+
+          static void generate(void){
+              memset(e,0,sizeof(e));
+              memset(bullet,0,sizeof(bullet));
+
+              cleared=0;
+              chest=0;
+              reward=rand()%3;
+
+              p.x=25;
+              p.y=GROUND;
+              p.vy=0;
+              p.jumps=2;
+              p.atk=0;
+              p.roll=0;
+              p.inv=25;
+
+              for(int i=0;i<MAXP;i++){
+                  plat[i].x=15+(i%3)*153+rand()%28;
+                  plat[i].y=185-(i/3)*63+rand()%17;
+                  plat[i].w=78+rand()%48;
+              }
+
+              bossMusic=(room==5||room==10);
+
+              if(bossMusic){
+                  count=1;
+
+                  e[0].x=360;
+                  e[0].y=GROUND;
+                  e[0].hp=room==5?65:110;
+                  e[0].maxhp=e[0].hp;
+                  e[0].type=room==5?2:3;
+                  e[0].cd=65;
+                  e[0].dir=-1;
+
+                  sound=5;
+              }else{
+                  count=2+room/2;
+
+                  if(count>MAXE)
+                      count=MAXE;
+
+                  for(int i=0;i<count;i++){
+                      e[i].x=130+rand()%315;
+                      e[i].y=GROUND;
+                      e[i].type=rand()%3==0?1:0;
+                      e[i].hp=6+room;
+                      e[i].maxhp=e[i].hp;
+                      e[i].dir=-1;
+                      e[i].cd=35+rand()%50;
+                  }
+              }
+          }
+
+          static void newGame(void){
+              memset(&p,0,sizeof(p));
+
+              room=1;
+              p.hp=100;
+              p.maxhp=100;
+              p.damage=5;
+              p.dir=1;
+              state=1;
+
+              srand(sceKernelGetSystemTimeLow());
+
+              generate();
+          }
+
+          static void hurt(int damage){
+              if(p.inv||p.roll)return;
+
+              p.hp-=damage;
+              p.inv=32;
+              shake=5;
+              sound=3;
+
+              if(p.hp<=0){
+                  p.hp=0;
+                  state=3;
+                  bossMusic=0;
+                  sound=5;
+              }
+          }
+
+          static void attack(void){
+              p.atk=7;
+              p.acd=12;
+              sound=2;
+
+              for(int i=0;i<count;i++){
+                  Enemy *m=&e[i];
+
+                  if(m->hp<=0)continue;
+
+                  float dx=(m->x-p.x)*p.dir;
+                  float dy=m->y-p.y;
+
+                  int reach=m->type>=2?60:48;
+
+                  if(dx>=-15&&dx<reach&&
+                     dy>-30&&dy<34){
+
+                      m->hp-=p.damage;
+                      m->hit=5;
+
+                      if(m->type<2)
+                          m->x+=p.dir*8;
+
+                      if(m->x<15)m->x=15;
+                      if(m->x>465)m->x=465;
+
+                      if(m->hp<=0){
+                          m->hp=0;
+                          sound=4;
+                      }
+                  }
+              }
+          }
+
+          static void updatePlayer(
+              unsigned int key,
+              unsigned int press,
+              int analog){
+
+              if(p.inv>0)p.inv--;
+              if(p.atk>0)p.atk--;
+              if(p.acd>0)p.acd--;
+              if(p.rcd>0)p.rcd--;
+              if(p.roll>0)p.roll--;
+
+              int move=0;
+
+              if((key&PSP_CTRL_LEFT)||analog<72)
+                  move=-1;
+              if((key&PSP_CTRL_RIGHT)||analog>184)
+                  move=1;
+
+              if(!p.roll){
+                  if(move)p.dir=move;
+                  p.x+=move*3.7f;
+              }
+
+              if((press&PSP_CTRL_CROSS)&&
+                 p.jumps>0&&!p.roll){
+                  p.vy=-10.5f;
+                  p.jumps--;
+                  sound=1;
+              }
+
+              if((press&PSP_CTRL_CIRCLE)&&
+                 !p.rcd){
+                  p.roll=10;
+                  p.rcd=28;
+                  sound=2;
+              }
+
+              if(p.roll)
+                  p.x+=p.dir*6.5f;
+
+              if((key&PSP_CTRL_SQUARE)&&
+                 !p.acd&&!p.roll)
+                  attack();
+
+              if(p.x<9)p.x=9;
+              if(p.x>471)p.x=471;
+
+              float old=p.y;
+
+              p.vy+=0.68f;
+              if(p.vy>12)p.vy=12;
+              p.y+=p.vy;
+
+              if(p.vy>=0&&
+                 !(key&PSP_CTRL_DOWN)){
+                  for(int i=0;i<MAXP;i++){
+                      Platform a=plat[i];
+
+                      if(p.x>a.x-5&&
+                         p.x<a.x+a.w+5&&
+                         old<=a.y&&
+                         p.y>=a.y){
+
+                          p.y=a.y;
+                          p.vy=0;
+                          p.jumps=2;
+                      }
+                  }
+              }
+
+              if(p.y>=GROUND){
+                  p.y=GROUND;
+                  p.vy=0;
+                  p.jumps=2;
+              }
+
+              if(p.y<25){
+                  p.y=25;
+                  p.vy=0;
+              }
+          }
+
+          static void updateEnemies(void){
+              int alive=0;
+
+              for(int i=0;i<count;i++){
+                  Enemy *m=&e[i];
+
+                  if(m->hp<=0)continue;
+                  alive++;
+
+                  if(m->hit>0)m->hit--;
+                  if(m->cd>0)m->cd--;
+
+                  float dx=p.x-m->x;
+                  float dy=(p.y-12)-(m->y-12);
+
+                  m->dir=dx>0?1:-1;
+
+                  if(m->type==0){
+                      if(fabsf(dx)>14&&!m->hit)
+                          m->x+=m->dir*1.15f;
+                  }
+
+                  if(m->type==1){
+                      if(fabsf(dx)>155)
+                          m->x+=m->dir*0.8f;
+
+                      if(!m->cd){
+                          float len=sqrtf(dx*dx+dy*dy);
+
+                          if(len<1)len=1;
+
+                          shoot(m->x,m->y-13,
+                                dx/len*3.0f,
+                                dy/len*3.0f);
+
+                          m->cd=70;
+                      }
+                  }
+
+                  if(m->type>=2){
+                      int phase=m->hp<=m->maxhp/2;
+
+                      if(fabsf(dx)>28&&m->cd>17)
+                          m->x+=m->dir*
+                              (phase?2.2f:1.25f);
+
+                      if(m->cd==0){
+
+                          float speed=phase?4.1f:3.1f;
+
+                          shoot(m->x,m->y-15,
+                                m->dir*speed,0);
+
+                          shoot(m->x,m->y-15,
+                                m->dir*speed,-1.8f);
+
+                          if(phase||m->type==3){
+                              shoot(m->x,m->y-15,
+                                    m->dir*speed,-3.2f);
+
+                              shoot(m->x,m->y-15,
+                                    -m->dir*speed,0);
+                          }
+
+                          if(m->type==3){
+                              for(int j=0;j<5;j++)
+                                  shoot(50+j*92,32,
+                                        0,3.0f);
+                          }
+
+                          shake=4;
+                          sound=5;
+                          m->cd=phase?40:65;
+                      }
+                  }
+
+                  if(m->x<14)m->x=14;
+                  if(m->x>466)m->x=466;
+
+                  int touch=m->type>=2?25:14;
+
+                  if(fabsf(p.x-m->x)<touch&&
+                     fabsf(p.y-m->y)<24){
+
+                      hurt(m->type>=2?16:8);
+
+                      if(state!=1)return;
+                  }
+              }
+
+              if(!alive&&!cleared){
+                  cleared=1;
+                  chest=1;
+                  bossMusic=0;
+                  sound=4;
+
+                  memset(bullet,0,sizeof(bullet));
+
+                  if(room==10)
+                      state=4;
+              }
+          }
+
+          static void updateBullets(void){
+              for(int i=0;i<MAXB;i++){
+                  Bullet *b=&bullet[i];
+
+                  if(!b->active)continue;
+
+                  b->x+=b->vx;
+                  b->y+=b->vy;
+
+                  if(b->x<0||b->x>=W||
+                     b->y<0||b->y>GROUND){
+                      b->active=0;
+                      continue;
+                  }
+
+                  if(fabsf(b->x-p.x)<9&&
+                     fabsf(b->y-(p.y-12))<13){
+                      hurt(10);
+                      b->active=0;
+                      if(state!=1)return;
+                  }
+              }
+          }
+
+          static void update(unsigned int key,
+                             unsigned int press,
+                             int analog){
+
+              if(state==0||state==3||state==4){
+                  if(press&PSP_CTRL_START)
+                      newGame();
+
+                  return;
+              }
+
+              if(press&PSP_CTRL_START){
+                  state=state==2?1:2;
+                  return;
+              }
+
+              if(state==2)return;
+
+              if(shake>0)shake--;
+
+              updatePlayer(key,press,analog);
+              updateEnemies();
+
+              if(state!=1)return;
+
+              updateBullets();
+
+              if(state!=1)return;
+
+              if(chest&&fabsf(p.x-240)<28&&
+                 p.y>215&&
+                 (press&PSP_CTRL_TRIANGLE)){
+
+                  if(reward==0)
+                      p.damage+=2;
+
+                  if(reward==1){
+                      p.hp+=35;
+                      if(p.hp>p.maxhp)
+                          p.hp=p.maxhp;
+                  }
+
+                  if(reward==2){
+                      p.maxhp+=15;
+                      p.hp+=15;
+                  }
+
+                  chest=0;
+                  sound=4;
+              }
+
+              if(cleared&&p.x>451&&p.y>215){
+                  room++;
+
+                  p.hp+=8;
+                  if(p.hp>p.maxhp)
+                      p.hp=p.maxhp;
+
+                  generate();
+              }
+          }
+
+          static void background(void){
+              uint32_t sky=room<=5?
+                  C(16,19,39):C(37,15,34);
+
+              for(int y=0;y<H;y++){
+                  uint32_t *row=fb+y*S;
+                  for(int x=0;x<W;x++)
+                      row[x]=sky;
+              }
+
+              rect(0,120,W,125,
+                  room<=5?C(29,30,58):C(60,24,42));
+
+              rect(356,32,48,45,C(96,77,125));
+              rect(363,26,34,57,C(96,77,125));
+
+              rect(372,30,25,47,C(147,112,148));
+
+              for(int i=0;i<12;i++){
+                  int x=i*45-10;
+                  int y=76+(i*47+room*17)%78;
+
+                  rect(x,y,30,170,C(24,22,43));
+                  rect(x-4,y,38,6,C(49,40,67));
+
+                  for(int j=0;j<3;j++){
+                      rect(x+10,y+15+j*23,
+                           6,11,C(121,65,67));
+                  }
+              }
+
+              for(int i=0;i<36;i++){
+                  int x=(i*79+frame/5)%W;
+                  int y=238-((i*41+frame/2)%220);
+
+                  rect(x,y,2,2,
+                       i%3?C(168,79,60):GOLD);
+              }
+
+              rect(0,GROUND,W,30,C(45,38,58));
+              rect(0,GROUND,W,4,C(128,101,113));
+
+              for(int i=0;i<20;i++){
+                  rect(i*25,GROUND+5,2,26,
+                       C(27,23,42));
+                  rect(i*25+3,GROUND+8,17,2,
+                       C(61,46,66));
+              }
+
+              for(int i=0;i<MAXP;i++){
+                  Platform a=plat[i];
+
+                  rect(a.x,a.y,a.w,10,
+                       C(65,54,81));
+
+                  rect(a.x,a.y,a.w,3,
+                       C(158,117,116));
+
+                  rect(a.x+6,a.y+10,7,5,
+                       C(46,38,61));
+
+                  rect(a.x+a.w-14,a.y+10,7,5,
+                       C(46,38,61));
+              }
+
+              rect(447,193,29,49,
+                   C(60,50,76));
+
+              rect(452,198,19,44,
+                   cleared?CYAN:C(17,15,31));
+
+              if(cleared){
+                  rect(456,201,11,38,C(31,116,130));
+                  text(442,178,"GO",3,CYAN);
+              }else{
+                  rect(458,214,7,9,RED);
+              }
+          }
+
+          static void drawPlayer(void){
+              int x=(int)p.x;
+              int y=(int)p.y;
+
+              if(p.inv&&(frame/3)%2)return;
+
+              if(p.roll){
+                  rect(x-10,y-13,20,12,CYAN);
+                  rect(x-7,y-16,14,16,
+                       C(36,142,147));
+
+                  rect(x-3,y-12,6,6,WHITE);
+                  return;
+              }
+
+              int step=(frame/5)%2;
+
+              rect(x-6,y-8,5,8-step,
+                   C(54,51,90));
+              rect(x+2,y-8,5,7+step,
+                   C(54,51,90));
+
+              rect(x-7,y-19,14,12,
+                   C(33,125,134));
+
+              rect(x-5,y-19,10,9,CYAN);
+              rect(x-7,y-29,14,11,
+                   C(53,64,91));
+
+              rect(x-5,y-31,10,4,
+                   C(82,95,115));
+
+              rect(x-5,y-25,10,4,DARK);
+              rect(x+p.dir*3-1,y-25,3,3,GOLD);
+
+              rect(x-8,y-19,16,3,GOLD);
+
+              rect(p.dir>0?x-15:x+6,
+                   y-18,9,4,C(226,103,51));
+
+              if(p.atk){
+                  int start=p.dir>0?x+5:x-43;
+
+                  rect(start,y-20,38,4,WHITE);
+                  rect(start,y-16,38,2,CYAN);
+
+                  rect(p.dir>0?x+36:x-43,
+                       y-25,7,5,WHITE);
+              }else{
+                  rect(x+p.dir*8-1,y-21,3,17,
+                       C(186,196,202));
+              }
+          }
+
+          static void drawEnemies(void){
+              for(int i=0;i<count;i++){
+                  Enemy *m=&e[i];
+
+                  if(m->hp<=0)continue;
+
+                  int x=(int)m->x;
+                  int y=(int)m->y;
+
+                  if(m->type<2){
+                      uint32_t color=m->type?
+                          PURPLE:RED;
+
+                      if(m->hit)color=WHITE;
+
+                      rect(x-7,y-17,14,13,color);
+                      rect(x-5,y-24,10,9,color);
+
+                      rect(x-7,y-6,5,6,
+                           C(55,36,65));
+                      rect(x+2,y-6,5,6,
+                           C(55,36,65));
+
+                      rect(x-4,y-21,8,3,DARK);
+                      rect(x+m->dir*2-1,y-21,
+                           3,3,GOLD);
+
+                      if(m->type==1)
+                          rect(x-10,y-16,20,3,
+                               C(211,142,242));
+
+                      rect(x-11,y-31,22,3,DARK);
+
+                      rect(x-11,y-31,
+                           22*m->hp/m->maxhp,
+                           3,RED);
+                  }else{
+                      uint32_t color=
+                          m->type==2?
+                          C(170,74,49):
+                          C(112,58,157);
+
+                      if(m->hit)color=WHITE;
+
+                      rect(x-20,y-37,40,30,color);
+                      rect(x-15,y-52,30,22,color);
+
+                      rect(x-22,y-58,8,17,GOLD);
+                      rect(x+14,y-58,8,17,GOLD);
+
+                      rect(x-12,y-46,24,8,DARK);
+
+                      rect(x-9,y-44,6,4,RED);
+                      rect(x+3,y-44,6,4,RED);
+
+                      rect(x-28,y-34,9,24,color);
+                      rect(x+19,y-34,9,24,color);
+
+                      rect(x-17,y-9,12,9,
+                           C(64,40,70));
+                      rect(x+5,y-9,12,9,
+                           C(64,40,70));
+
+                      if(m->hp<=m->maxhp/2)
+                          rect(x-5,y-29,10,12,GOLD);
+
+                      if(m->cd<15){
+                          rect(x-25,y-65,50,3,RED);
+                          rect(x-2,y-77,4,8,GOLD);
+                      }
+
+                      rect(113,31,254,10,DARK);
+                      rect(115,33,
+                           250*m->hp/m->maxhp,6,RED);
+
+                      text(181,45,
+                           m->type==2?
+                           "IRON HORN":"VOID KING",
+                           2,GOLD);
+                  }
+              }
+          }
+
+          static void drawHUD(void){
+              rect(5,5,171,23,DARK);
+
+              rect(11,10,104,10,
+                   C(67,30,55));
+
+              rect(13,12,
+                   100*p.hp/p.maxhp,6,RED);
+
+              number(120,10,p.hp,2,WHITE);
+
+              rect(11,23,
+                   100*(28-p.rcd)/28,2,CYAN);
+
+              text(190,10,"ROOM",2,WHITE);
+              number(229,10,room,2,GOLD);
+
+              text(310,10,"DMG",2,WHITE);
+              number(342,10,p.damage,2,GOLD);
+
+              if(chest){
+                  rect(229,226,22,16,
+                       C(130,68,36));
+                  rect(229,226,22,4,GOLD);
+                  rect(238,231,5,7,GOLD);
+
+                  if(reward==0)
+                      text(207,209,"POWER",2,GOLD);
+
+                  if(reward==1)
+                      text(211,209,"HEAL",2,CYAN);
+
+                  if(reward==2)
+                      text(207,209,"LIFE",2,RED);
+
+                  if(fabsf(p.x-240)<28&&p.y>215)
+                      text(203,192,"TRIANGLE",2,WHITE);
+              }
+
+              for(int i=0;i<MAXB;i++){
+                  if(!bullet[i].active)continue;
+
+                  int x=(int)bullet[i].x;
+                  int y=(int)bullet[i].y;
+
+                  rect(x-4,y-4,8,8,RED);
+                  rect(x-2,y-2,4,4,GOLD);
+              }
+
+              if(shake){
+                  rect(0,0,W,3,RED);
+                  rect(0,H-3,W,3,RED);
+                  rect(0,0,3,H,RED);
+                  rect(W-3,0,3,H,RED);
+              }
+          }
+
+          static void panel(const char *title,
+                            int x,uint32_t color){
+              rect(70,79,340,116,DARK);
+              rect(70,79,340,3,color);
+              rect(70,192,340,3,color);
+
+              text(x,99,title,5,color);
+              text(148,151,"PRESS START",4,WHITE);
+          }
+
+          static void draw(void){
+              background();
+
+              if(state==0){
+                  rect(40,59,400,154,DARK);
+
+                  rect(40,59,400,3,GOLD);
+                  rect(40,210,400,3,CYAN);
+
+                  text(101,80,"ASHFALL",10,GOLD);
+                  text(147,145,"PSP EDITION",4,CYAN);
+
+                  if((frame/18)%2==0)
+                      text(151,181,"PRESS START",4,
+                           WHITE);
+
+                  text(174,228,"VERSION 02",3,
+                       C(151,132,168));
+
+                  return;
+              }
+
+              drawEnemies();
+              drawPlayer();
+              drawHUD();
+
+              if(state==2)
+                  panel("PAUSE",190,CYAN);
+
+              if(state==3)
+                  panel("YOU DIED",160,RED);
+
+              if(state==4)
+                  panel("VICTORY",170,GOLD);
+          }
+
+          int main(void){
+              setupCallbacks();
+
+              sceCtrlSetSamplingCycle(0);
+              sceCtrlSetSamplingMode(
+                  PSP_CTRL_MODE_ANALOG);
+
+              sceDisplaySetMode(0,W,H);
+
+              uintptr_t base=
+                  (uintptr_t)sceGeEdramGetAddr();
+
+              base|=0x40000000u;
+
+              screen[0]=(uint32_t*)base;
+              screen[1]=screen[0]+S*H;
+
+              fb=screen[0];
+
+              memset(screen[0],0,S*H*4);
+              memset(screen[1],0,S*H*4);
+
+              sceDisplaySetFrameBuf(
+                  screen[0],S,
+                  PSP_DISPLAY_PIXEL_FORMAT_8888,
+                  PSP_DISPLAY_SETBUF_IMMEDIATE);
+
+              int audioOK=pspAudioInit();
+
+              if(audioOK)
+                  pspAudioSetChannelCallback(
+                      0,audio,NULL);
+
+              SceCtrlData pad={0};
+              unsigned int previous=0;
+
+              page=1;
+
+              while(running){
+                  sceCtrlPeekBufferPositive(&pad,1);
+
+                  unsigned int key=pad.Buttons;
+                  unsigned int press=key&~previous;
+
+                  previous=key;
+
+                  if((key&PSP_CTRL_SELECT)&&
+                     (key&PSP_CTRL_START))
+                      break;
+
+                  update(key,press,pad.Lx);
+
+                  fb=screen[page];
+
+                  draw();
+
+                  sceDisplayWaitVblankStart();
+
+                  sceDisplaySetFrameBuf(
+                      fb,S,
+                      PSP_DISPLAY_PIXEL_FORMAT_8888,
+                      PSP_DISPLAY_SETBUF_IMMEDIATE);
+
+                  page^=1;
+
+                  sceDisplayWaitVblankStart();
+
+                  frame++;
+              }
+
+              if(audioOK)
+                  pspAudioEnd();
+
+              sceKernelExitGame();
+              return 0;
+          }
+          GAME
+
+      - name: Compile PSP game
+        run: |
+          docker run --rm \
+            -v "$PWD/game:/project" \
+            -w /project \
+            pspdev/pspdev:latest \
+            make
+
+      - name: Prepare PSP folder
+        run: |
+          mkdir -p release/PSP/GAME/ASHFALL
+          cp game/EBOOT.PBP release/PSP/GAME/ASHFALL/
+          test -s release/PSP/GAME/ASHFALL/EBOOT.PBP
+
+      - name: Downloadable PSP game
+        uses: actions/upload-artifact@v7
+        with:
+          name: ASHFALL-PSP-v0.2
+          path: release/
+          if-no-files-found: error
+
+      - name: Downloadable source code
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ASHFALL-SOURCE
+          path: |
+            game/main.c
+            game/Makefile
